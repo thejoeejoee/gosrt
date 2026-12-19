@@ -17,9 +17,12 @@ type ReceiveConfig struct {
 	InitialSequenceNumber circular.Number
 	PeriodicACKInterval   uint64 // microseconds
 	PeriodicNAKInterval   uint64 // microseconds
-	OnSendACK             func(seq circular.Number, light bool)
-	OnSendNAK             func(list []circular.Number)
-	OnDeliver             func(p packet.Packet)
+	// LossMaxTTL is the packet reorder tolerance (SRTO_LOSSMAXTTL): a gap is reported as lost
+	// only after this many newer packets arrived without filling it. 0 = report at once.
+	LossMaxTTL uint32
+	OnSendACK  func(seq circular.Number, light bool)
+	OnSendNAK  func(list []circular.Number)
+	OnDeliver  func(p packet.Packet)
 }
 
 // receiver implements the Receiver interface
@@ -34,6 +37,10 @@ type receiver struct {
 
 	periodicACKInterval uint64 // config
 	periodicNAKInterval uint64 // config
+	lossMaxTTL          uint32 // config
+
+	// gaps not reported yet: they may be reordering, not loss (SRTO_LOSSMAXTTL)
+	pendingLoss []pendingLoss
 
 	lastPeriodicACK uint64
 	lastPeriodicNAK uint64
@@ -75,6 +82,7 @@ func NewReceiver(config ReceiveConfig) congestion.Receiver {
 
 		periodicACKInterval: config.PeriodicACKInterval,
 		periodicNAKInterval: config.PeriodicNAKInterval,
+		lossMaxTTL:          config.LossMaxTTL,
 
 		avgPayloadSize: 1456, //  5.1.2. SRT's Default LiveCC Algorithm
 
@@ -217,6 +225,7 @@ func (r *receiver) Push(pkt packet.Packet) {
 				break
 			} else if p.Header().PacketSequenceNumber.Gt(pkt.Header().PacketSequenceNumber) {
 				// Late arrival, this fills a gap
+				r.fillPendingLoss(pkt.Header().PacketSequenceNumber)
 				r.statistics.PktBuf++
 				r.statistics.PktUnique++
 				r.statistics.PktLate++
@@ -233,20 +242,23 @@ func (r *receiver) Push(pkt packet.Packet) {
 
 		return
 	} else {
-		// Too far ahead, there are some missing sequence numbers, immediate NAK report
-		// here we can prevent a possibly unnecessary NAK with implementing SRTO_LOSSMAXTTL
-		r.sendNAK([]circular.Number{
-			r.maxSeenSequenceNumber.Inc(),
-			pkt.Header().PacketSequenceNumber.Dec(),
-		})
-
-		// The distance is one more than the actual lost packets
-		len := uint64(pkt.Header().PacketSequenceNumber.Distance(r.maxSeenSequenceNumber)) - 1
-		r.statistics.PktLoss += len
-		r.statistics.ByteLoss += len * uint64(r.avgPayloadSize)
+		// Too far ahead, there are some missing sequence numbers
+		from, to := r.maxSeenSequenceNumber.Inc(), pkt.Header().PacketSequenceNumber.Dec()
+		if r.lossMaxTTL == 0 {
+			// immediate NAK report
+			r.sendNAK([]circular.Number{from, to})
+			r.countLoss(from, to)
+		} else {
+			// SRTO_LOSSMAXTTL: with several paths (bonding) packets routinely arrive out of order.
+			// Hold the gap back; it's reported only if it's still open after lossMaxTTL newer
+			// packets (the periodic NAK skips it until then).
+			r.pendingLoss = append(r.pendingLoss, pendingLoss{from: from, to: to, ttl: r.lossMaxTTL})
+		}
 
 		r.maxSeenSequenceNumber = pkt.Header().PacketSequenceNumber
 	}
+
+	r.agePendingLoss()
 
 	r.statistics.PktBuf++
 	r.statistics.PktUnique++
@@ -255,6 +267,69 @@ func (r *receiver) Push(pkt packet.Packet) {
 	r.statistics.ByteUnique += pktLen
 
 	r.packetList.PushBack(pkt)
+}
+
+// pendingLoss is a gap of [from, to] (inclusive) that is not reported yet.
+type pendingLoss struct {
+	from, to circular.Number
+	ttl      uint32 // newer packets still to wait for
+}
+
+func (r *receiver) countLoss(from, to circular.Number) {
+	n := uint64(to.Distance(from)) + 1
+	r.statistics.PktLoss += n
+	r.statistics.ByteLoss += n * uint64(r.avgPayloadSize)
+}
+
+// fillPendingLoss removes seq, which just arrived, from the gaps not reported yet.
+func (r *receiver) fillPendingLoss(seq circular.Number) {
+	for i, g := range r.pendingLoss {
+		if seq.Lt(g.from) || seq.Gt(g.to) {
+			continue
+		}
+		parts := []pendingLoss{}
+		if seq.Gt(g.from) {
+			parts = append(parts, pendingLoss{from: g.from, to: seq.Dec(), ttl: g.ttl})
+		}
+		if seq.Lt(g.to) {
+			parts = append(parts, pendingLoss{from: seq.Inc(), to: g.to, ttl: g.ttl})
+		}
+		r.pendingLoss = append(r.pendingLoss[:i], append(parts, r.pendingLoss[i+1:]...)...)
+		return
+	}
+}
+
+// agePendingLoss counts one more arrived packet against every held-back gap and reports the gaps
+// that are still open after lossMaxTTL packets.
+func (r *receiver) agePendingLoss() {
+	if len(r.pendingLoss) == 0 {
+		return
+	}
+	expired := []circular.Number{}
+	kept := r.pendingLoss[:0]
+	for _, g := range r.pendingLoss {
+		if g.ttl <= 1 {
+			expired = append(expired, g.from, g.to)
+			r.countLoss(g.from, g.to)
+			continue
+		}
+		g.ttl--
+		kept = append(kept, g)
+	}
+	r.pendingLoss = kept
+	if len(expired) != 0 {
+		r.sendNAK(expired)
+	}
+}
+
+// isPendingLoss tells whether seq is in a gap that is still held back.
+func (r *receiver) isPendingLoss(seq circular.Number) bool {
+	for _, g := range r.pendingLoss {
+		if !seq.Lt(g.from) && !seq.Gt(g.to) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *receiver) periodicACK(now uint64) (ok bool, sequenceNumber circular.Number, lite bool) {
@@ -346,12 +421,31 @@ func (r *receiver) periodicNAK(now uint64) []circular.Number {
 			continue
 		}
 
-		// If this packet is not in sequence, we stop here and report that gap.
+		// If this packet is not in sequence, we stop here and report that gap, minus the parts
+		// still held back by the reorder tolerance (SRTO_LOSSMAXTTL).
 		if !p.Header().PacketSequenceNumber.Equals(ackSequenceNumber.Inc()) {
-			nackSequenceNumber := ackSequenceNumber.Inc()
-
-			list = append(list, nackSequenceNumber)
-			list = append(list, p.Header().PacketSequenceNumber.Dec())
+			from, to := ackSequenceNumber.Inc(), p.Header().PacketSequenceNumber.Dec()
+			if len(r.pendingLoss) == 0 {
+				list = append(list, from, to)
+			} else {
+				start, open := from, false
+				for s := from; ; s = s.Inc() {
+					if r.isPendingLoss(s) {
+						if open {
+							list = append(list, start, s.Dec())
+							open = false
+						}
+					} else if !open {
+						start, open = s, true
+					}
+					if s.Equals(to) {
+						break
+					}
+				}
+				if open {
+					list = append(list, start, to)
+				}
+			}
 		}
 
 		ackSequenceNumber = p.Header().PacketSequenceNumber

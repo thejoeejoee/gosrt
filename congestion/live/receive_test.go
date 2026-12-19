@@ -762,3 +762,86 @@ func TestRecvLost(t *testing.T) {
 	require.Equal(t, uint64(3), recv.statistics.PktLoss)
 	require.Equal(t, uint64(3), recv.statistics.PktLost)
 }
+
+func mockLiveRecvTTL(ttl uint32, onSendNAK func(list []circular.Number)) *receiver {
+	recv := NewReceiver(ReceiveConfig{
+		InitialSequenceNumber: circular.New(0, packet.MAX_SEQUENCENUMBER),
+		PeriodicACKInterval:   10,
+		PeriodicNAKInterval:   20,
+		LossMaxTTL:            ttl,
+		OnSendNAK:             onSendNAK,
+	})
+
+	return recv.(*receiver)
+}
+
+func pushSeq(recv *receiver, seqs ...uint32) {
+	addr, _ := net.ResolveIPAddr("ip", "127.0.0.1")
+	for _, s := range seqs {
+		p := packet.NewPacket(addr)
+		p.Header().PacketSequenceNumber = circular.New(s, packet.MAX_SEQUENCENUMBER)
+		p.Header().PktTsbpdTime = uint64(s + 1)
+		recv.Push(p)
+	}
+}
+
+func TestRecvLossMaxTTLReorderIsNotNAKed(t *testing.T) {
+	naks := [][]uint32{}
+	recv := mockLiveRecvTTL(5, func(list []circular.Number) {
+		l := []uint32{}
+		for _, n := range list {
+			l = append(l, n.Val())
+		}
+		naks = append(naks, l)
+	})
+
+	// 3 and 4 arrive late (another path), within the tolerance
+	pushSeq(recv, 0, 1, 2, 5, 6, 3, 7, 4, 8, 9)
+	require.Empty(t, naks, "reordering within lossMaxTTL is not reported")
+	require.Empty(t, recv.pendingLoss)
+
+	// the periodic NAK has nothing to report either
+	recv.Tick(100)
+	require.Empty(t, naks)
+	require.Equal(t, uint64(0), recv.statistics.PktLoss)
+}
+
+func TestRecvLossMaxTTLRealLossIsNAKedAfterTTL(t *testing.T) {
+	naks := [][]uint32{}
+	recv := mockLiveRecvTTL(3, func(list []circular.Number) {
+		l := []uint32{}
+		for _, n := range list {
+			l = append(l, n.Val())
+		}
+		naks = append(naks, l)
+	})
+
+	pushSeq(recv, 0, 1, 4, 5) // 2..3 missing; 2 newer packets so far (4, 5)
+	require.Empty(t, naks)
+	recv.Tick(100) // periodic NAK skips the held-back gap
+	require.Empty(t, naks)
+	pushSeq(recv, 6) // third newer packet: the gap is reported
+	require.Equal(t, [][]uint32{{2, 3}}, naks)
+	require.Equal(t, uint64(2), recv.statistics.PktLoss)
+}
+
+func TestRecvLossMaxTTLPartialFill(t *testing.T) {
+	naks := [][]uint32{}
+	recv := mockLiveRecvTTL(4, func(list []circular.Number) {
+		l := []uint32{}
+		for _, n := range list {
+			l = append(l, n.Val())
+		}
+		naks = append(naks, l)
+	})
+
+	pushSeq(recv, 0, 5, 2, 6, 7, 8)                  // 1..4 open, 2 fills the middle, 1, 3, 4 stay missing
+	require.Equal(t, [][]uint32{{1, 1, 3, 4}}, naks) // one NAK report, two ranges
+}
+
+func TestRecvLossMaxTTLZeroKeepsImmediateNAK(t *testing.T) {
+	naks := 0
+	recv := mockLiveRecvTTL(0, func(list []circular.Number) { naks++ })
+	pushSeq(recv, 0, 1, 3)
+	require.Equal(t, 1, naks)
+}
