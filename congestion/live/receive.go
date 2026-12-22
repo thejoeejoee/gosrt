@@ -38,6 +38,7 @@ type receiver struct {
 	periodicACKInterval uint64 // config
 	periodicNAKInterval uint64 // config
 	lossMaxTTL          uint32 // config
+	rtt                 uint64 // microseconds, smoothed round-trip time
 
 	// gaps not reported yet: they may be reordering, not loss (SRTO_LOSSMAXTTL)
 	pendingLoss []pendingLoss
@@ -82,6 +83,7 @@ func NewReceiver(config ReceiveConfig) congestion.Receiver {
 
 		periodicACKInterval: config.PeriodicACKInterval,
 		periodicNAKInterval: config.PeriodicNAKInterval,
+		rtt:                 100_000, // as the connection's initial RTT
 		lossMaxTTL:          config.LossMaxTTL,
 
 		avgPayloadSize: 1456, //  5.1.2. SRT's Default LiveCC Algorithm
@@ -252,7 +254,12 @@ func (r *receiver) Push(pkt packet.Packet) {
 			// SRTO_LOSSMAXTTL: with several paths (bonding) packets routinely arrive out of order.
 			// Hold the gap back; it's reported only if it's still open after lossMaxTTL newer
 			// packets (the periodic NAK skips it until then).
-			r.pendingLoss = append(r.pendingLoss, pendingLoss{from: from, to: to, ttl: r.lossMaxTTL})
+			// It's also reported before it's too late for a retransmission (expirePendingLoss).
+			deadline := pkt.Header().PktTsbpdTime
+			if last := r.packetList.Back(); last != nil {
+				deadline = last.Value.(packet.Packet).Header().PktTsbpdTime
+			}
+			r.pendingLoss = append(r.pendingLoss, pendingLoss{from: from, to: to, ttl: r.lossMaxTTL, deadline: deadline})
 		}
 
 		r.maxSeenSequenceNumber = pkt.Header().PacketSequenceNumber
@@ -273,6 +280,7 @@ func (r *receiver) Push(pkt packet.Packet) {
 type pendingLoss struct {
 	from, to circular.Number
 	ttl      uint32 // newer packets still to wait for
+	deadline uint64 // PktTsbpdTime of the last packet before the gap, 0 = none
 }
 
 func (r *receiver) countLoss(from, to circular.Number) {
@@ -289,10 +297,14 @@ func (r *receiver) fillPendingLoss(seq circular.Number) {
 		}
 		parts := []pendingLoss{}
 		if seq.Gt(g.from) {
-			parts = append(parts, pendingLoss{from: g.from, to: seq.Dec(), ttl: g.ttl})
+			lower := g
+			lower.to = seq.Dec()
+			parts = append(parts, lower)
 		}
 		if seq.Lt(g.to) {
-			parts = append(parts, pendingLoss{from: seq.Inc(), to: g.to, ttl: g.ttl})
+			upper := g
+			upper.from = seq.Inc()
+			parts = append(parts, upper)
 		}
 		r.pendingLoss = append(r.pendingLoss[:i], append(parts, r.pendingLoss[i+1:]...)...)
 		return
@@ -314,6 +326,43 @@ func (r *receiver) agePendingLoss() {
 			continue
 		}
 		g.ttl--
+		kept = append(kept, g)
+	}
+	r.pendingLoss = kept
+	if len(expired) != 0 {
+		r.sendNAK(expired)
+	}
+}
+
+// lossRetransmitMargin is added to the RTT for the time a retransmission needs, in microseconds.
+const lossRetransmitMargin = 20_000
+
+// expirePendingLoss reports the held-back gaps that can't wait for lossMaxTTL packets anymore: a
+// retransmission requested any later wouldn't arrive before the packets are due. lossMaxTTL counts
+// packets, so at a low packet rate it can take longer than the latency. A retransmission needs a round
+// trip; a margin covers the tick and the sender. If even half of that isn't left, a retransmission can't
+// make it anyway; such a gap is left to lossMaxTTL, so that an original that is still on its way doesn't
+// trigger a useless retransmission.
+//
+// The smoothed RTT is used, not RTT + 4*RTTVar as for the NAK interval: on cellular paths with a large
+// RTT variance that reports gaps far too early, and originals that arrive in time are retransmitted
+// anyway (more retransmissions and freezes in the broadcast-over-lte lab, #98). The caller must hold
+// the lock.
+func (r *receiver) expirePendingLoss(now uint64) {
+	if len(r.pendingLoss) == 0 {
+		return
+	}
+	reserve := r.rtt + lossRetransmitMargin
+	expired := []circular.Number{}
+	kept := r.pendingLoss[:0]
+	for _, g := range r.pendingLoss {
+		if g.deadline > now {
+			if left := g.deadline - now; left <= reserve && left >= reserve/2 {
+				expired = append(expired, g.from, g.to)
+				r.countLoss(g.from, g.to)
+				continue
+			}
+		}
 		kept = append(kept, g)
 	}
 	r.pendingLoss = kept
@@ -461,6 +510,10 @@ func (r *receiver) Tick(now uint64) {
 		r.sendACK(sequenceNumber, lite)
 	}
 
+	r.lock.Lock()
+	r.expirePendingLoss(now)
+	r.lock.Unlock()
+
 	if list := r.periodicNAK(now); len(list) != 0 {
 		r.sendNAK(list)
 	}
@@ -526,6 +579,13 @@ func (r *receiver) Tick(now uint64) {
 		r.rate.last = now
 	}
 	r.lock.Unlock()
+}
+
+func (r *receiver) SetRTT(rtt uint64) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.rtt = rtt
 }
 
 func (r *receiver) SetNAKInterval(nakInterval uint64) {

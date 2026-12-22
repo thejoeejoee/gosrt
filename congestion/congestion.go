@@ -53,6 +53,9 @@ type Receiver interface {
 
 	// SetNAKInterval sets the interval between two periodic NAK messages to the sender in microseconds.
 	SetNAKInterval(nakInterval uint64)
+
+	// SetRTT sets the smoothed round-trip time in microseconds.
+	SetRTT(rtt uint64)
 }
 
 // SendStats are collected statistics from a sender

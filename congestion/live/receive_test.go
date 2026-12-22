@@ -780,7 +780,7 @@ func pushSeq(recv *receiver, seqs ...uint32) {
 	for _, s := range seqs {
 		p := packet.NewPacket(addr)
 		p.Header().PacketSequenceNumber = circular.New(s, packet.MAX_SEQUENCENUMBER)
-		p.Header().PktTsbpdTime = uint64(s + 1)
+		p.Header().PktTsbpdTime = 1_000_000 + uint64(s)*20_000 // 50 packets/s, due from 1 s on
 		recv.Push(p)
 	}
 }
@@ -843,5 +843,54 @@ func TestRecvLossMaxTTLZeroKeepsImmediateNAK(t *testing.T) {
 	naks := 0
 	recv := mockLiveRecvTTL(0, func(list []circular.Number) { naks++ })
 	pushSeq(recv, 0, 1, 3)
+	require.Equal(t, 1, naks)
+}
+
+func TestRecvLossMaxTTLReportedBeforeDeadline(t *testing.T) {
+	naks := [][]uint32{}
+	recv := mockLiveRecvTTL(50, func(list []circular.Number) {
+		l := []uint32{}
+		for _, n := range list {
+			l = append(l, n.Val())
+		}
+		naks = append(naks, l)
+	})
+	recv.SetRTT(40_000) // + margin = 60 ms for a retransmission
+
+	// 1 is lost; 0 is due at 1 s. 20 newer packets: far below the tolerance of 50.
+	pushSeq(recv, 0)
+	for s := uint32(2); s <= 21; s++ {
+		pushSeq(recv, s)
+	}
+	recv.Tick(1_000_000 - 60_000 - 1)
+	require.Empty(t, naks)
+	recv.Tick(1_000_000 - 60_000) // just the time for a retransmission left until 0 is due: report it now
+	require.Equal(t, [][]uint32{{1, 1}}, naks)
+	require.Empty(t, recv.pendingLoss)
+	require.Equal(t, uint64(1), recv.statistics.PktLoss)
+}
+
+func TestRecvLossMaxTTLTooLateIsLeftToTTL(t *testing.T) {
+	naks := 0
+	recv := mockLiveRecvTTL(50, func(list []circular.Number) { naks++ })
+	recv.SetRTT(40_000) // a retransmission needs 60 ms
+
+	// The gap is found only 20 ms before 0 is due: a retransmission can't make it, the original might.
+	pushSeq(recv, 0, 2)
+	recv.Tick(1_000_000 - 20_000)
+	require.Equal(t, 0, naks)
+	require.Len(t, recv.pendingLoss, 1)
+}
+
+func TestRecvLossMaxTTLIgnoresRTTVariance(t *testing.T) {
+	naks := 0
+	recv := mockLiveRecvTTL(50, func(list []circular.Number) { naks++ })
+	recv.SetRTT(40_000)
+	recv.SetNAKInterval(500_000) // (RTT + 4*RTTVar)/2 on a jittery path: doesn't move the deadline check
+
+	pushSeq(recv, 0, 2)
+	recv.Tick(1_000_000 - 500_000)
+	require.Equal(t, 0, naks, "half a second left: the original still has time")
+	recv.Tick(1_000_000 - 60_000)
 	require.Equal(t, 1, naks)
 }
