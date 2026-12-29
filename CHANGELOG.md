@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- A partial `Config.PacketFilter` without `cols`, e.g. just `fec`, as libsrt recommends for a receiver: it only completes the peer's filter configuration. A listener with `fec` thus uses FEC with the callers that ask for it (with their parameters) and none with the others, instead of rejecting the configuration. `Config.Validate` checks the values it has.
 - `Config.LossMaxDelay`, a max. age for a gap within the reorder tolerance: a gap is reported with a NAK once it's this old, even if fewer packets than the tolerance (`LossMaxTTL`) followed it. The tolerance counts packets, so in time it's short at a high packet rate and long at a low one, while the delay between the paths of a bonded sender is a time; this bounds it in time, whatever the rate. 0 (the default) means no limit. `Config.Validate` requires `LossMaxTTL` > 0 with it. It's not a libsrt option, so it can only be set in the config, not in an SRT URL.
 
 ### Fixed
